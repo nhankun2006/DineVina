@@ -28,7 +28,7 @@ Tài liệu mô tả kiến trúc, hợp đồng API, luật xếp hạng xác �
 1. **Nới lỏng tiêu chí mềm (`AF-1`):** Nếu `0` quán khớp đồng thời mọi tiêu chí mềm, hệ thống nới dần theo thứ tự (`từ khóa món/mô tả` → `dịp & tiện ích` → `ngân sách` → `ẩm thực` → `khu vực`) trong khi giữ nguyên ràng buộc cứng và liệt kê rõ trong `relaxed_constraints[]`.
 2. **Không có kết quả (`AF-2`):** Trả `items = []`, `fallback_used = true`, `fallback_reason = "no_eligible_venues"`, gợi ý khung giờ lân cận (`suggested_times`) và `f3_fallback_filters` để chuyển sang F3 (`UC-C04`).
 3. **LLM tùy chọn & Rule-based Fallback (`AF-3`):**
-   - Cấu hình qua `.env`: `F9_LLM_ENABLED`, `F9_LLM_PROVIDER` (`gemini` hoặc `openai`), `F9_LLM_MODEL`, `F9_LLM_API_KEY`, `F9_LLM_TIMEOUT_SECONDS` (mặc định `2.0s`). Không commit key thật.
+   - Cấu hình qua `.env`: `F9_LLM_ENABLED`, `F9_LLM_PROVIDER` (`gemini` hoặc `openai`), `F9_LLM_MODEL`, `F9_LLM_API_KEY`, `F9_LLM_TIMEOUT_SECONDS` (mặc định `2.0s`, gửi Gemini key qua header `x-goog-api-key`, biến rỗng `""` tự fallback về giá trị mặc định). Không commit key thật.
    - Kết quả từ LLM bắt buộc qua kiểm tra grounding số liệu (`_is_grounded_explanation`); nếu thiếu key, lỗi mạng, timeout hoặc LLM bịa số liệu, backend tự động fallback `< 500 ms` sang template xác định (`explanation_mode = "rule_based_fallback"`).
 
 ## 4. API Endpoints & Giao diện (`apps/web`)

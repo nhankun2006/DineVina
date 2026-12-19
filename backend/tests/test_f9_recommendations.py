@@ -457,3 +457,71 @@ def test_f9_soft_relaxation_and_zero_match_f3_fallback() -> None:
     assert z_body["f3_fallback_filters"]["district"] == "Quận 1"
     assert z_body["f3_fallback_filters"]["cuisine"] == "Ẩm thực Việt"
     assert z_body["f3_fallback_filters"]["party_size"] == 50
+
+
+def test_f9_empty_env_base_url_falls_back_to_default_gemini_url(monkeypatch) -> None:
+    ensure_db_seeded()
+    monkeypatch.setenv("F9_LLM_ENABLED", "true")
+    monkeypatch.setenv("F9_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("F9_LLM_BASE_URL", "")
+    monkeypatch.setenv("F9_LLM_MODEL", "")
+    monkeypatch.setenv("F9_LLM_TIMEOUT_SECONDS", "")
+    monkeypatch.setenv("F9_LLM_API_KEY", "dummy-test-key")
+
+    captured: dict[str, object] = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self) -> bytes:
+            import json as _json
+
+            return _json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": _json.dumps(
+                                            {
+                                                "explanations": {
+                                                    "v-hcmc-001": "Nhà Hàng Việt Xưa Sài Gòn tại Quận 1 có giá 200.000đ - 450.000đ/người."
+                                                }
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=2.0):
+        captured["url"] = req.full_url
+        captured["headers"] = dict(req.header_items())
+        captured["timeout"] = timeout
+        return _FakeResp()
+
+    monkeypatch.setattr(recommendation_service.urllib.request, "urlopen", _fake_urlopen)
+    resp = client.post(
+        "/api/recommendations",
+        json={
+            "consent_granted": True,
+            "party_size": 4,
+            "reserved_date": _future_non_monday_date(),
+            "reserved_time": "19:00",
+            "district": "Quận 1",
+            "limit": 1,
+        },
+    )
+    assert resp.status_code == 200
+    assert str(captured["url"]).startswith("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
+    assert "key=" not in str(captured["url"])
+    assert captured["timeout"] == 2.0
+    assert resp.json()["explanation_mode"] == "llm_grounded"

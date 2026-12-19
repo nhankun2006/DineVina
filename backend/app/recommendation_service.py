@@ -6,16 +6,24 @@ import re
 import time as time_mod
 import urllib.error
 import urllib.request
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException
+from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from .availability_service import calculate_public_availability
-from .models import VenueModel
+from .availability_service import (
+    ACTIVE_HOLD_STATES,
+    SLOT_STEP,
+    _overlaps,
+    expire_due_reservations,
+    get_or_create_settings,
+)
+from .models import ReservationModel, VenueAvailabilitySettingsModel, VenueModel
 from .promotions_service import get_active_public_promotions_by_venue
 from .schemas import (
     PublicPromotionOut,
@@ -681,7 +689,7 @@ def _call_llm_provider(
     candidates: list[_EvaluatedCandidate],
     intent: RecommendationParsedIntentOut,
 ) -> dict[str, str]:
-    provider = os.getenv("F9_LLM_PROVIDER", "gemini").strip().lower()
+    provider = os.getenv("F9_LLM_PROVIDER", "").strip().lower() or "gemini"
     api_key = (
         os.getenv("F9_LLM_API_KEY", "").strip()
         or os.getenv("GEMINI_API_KEY", "").strip()
@@ -690,11 +698,11 @@ def _call_llm_provider(
     if not api_key:
         raise RuntimeError("LLM_API_KEY_MISSING")
 
-    timeout_sec = float(os.getenv("F9_LLM_TIMEOUT_SECONDS", "2.0") or "2.0")
-    model = os.getenv(
-        "F9_LLM_MODEL",
-        "gemini-3.5-flash-lite" if provider == "gemini" else "gpt-4o-mini",
-    ).strip()
+    timeout_sec = float(os.getenv("F9_LLM_TIMEOUT_SECONDS", "").strip() or "2.0")
+    model = (
+        os.getenv("F9_LLM_MODEL", "").strip()
+        or ("gemini-3.5-flash-lite" if provider == "gemini" else "gpt-4o-mini")
+    )
     facts = [
         {
             "id": c.venue.id,
@@ -720,20 +728,31 @@ def _call_llm_provider(
     )
 
     if provider == "gemini":
-        base_url = os.getenv("F9_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-        url = f"{base_url}/models/{model}:generateContent?key={api_key}"
+        base_url = (
+            os.getenv("F9_LLM_BASE_URL", "").strip().rstrip("/")
+            or "https://generativelanguage.googleapis.com/v1beta"
+        )
+        url = f"{base_url}/models/{model}:generateContent"
         body = json.dumps(
             {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
             }
         ).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
         text_out = raw["candidates"][0]["content"]["parts"][0]["text"]
     else:
-        base_url = os.getenv("F9_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        base_url = (
+            os.getenv("F9_LLM_BASE_URL", "").strip().rstrip("/")
+            or "https://api.openai.com/v1"
+        )
         url = f"{base_url}/chat/completions"
         body = json.dumps(
             {
@@ -817,6 +836,130 @@ def get_recommendation_options(db: Session) -> RecommendationOptionsOut:
     )
 
 
+def _batch_calculate_availability(
+    db: Session,
+    venues: list[VenueModel],
+    date_value: str,
+    party_size: int,
+) -> dict[str, VenueAvailabilityOut]:
+    if not venues:
+        return {}
+
+    target_date = date.fromisoformat(date_value)
+    weekday = target_date.weekday()
+    venue_ids = [v.id for v in venues]
+
+    expire_due_reservations(db)
+
+    settings_rows = list(
+        db.scalars(
+            select(VenueAvailabilitySettingsModel)
+            .options(
+                selectinload(VenueAvailabilitySettingsModel.operating_hours),
+                selectinload(VenueAvailabilitySettingsModel.blocked_slots),
+            )
+            .where(VenueAvailabilitySettingsModel.venue_id.in_(venue_ids))
+        ).all()
+    )
+    settings_by_venue = {row.venue_id: row for row in settings_rows}
+    for venue in venues:
+        if venue.id not in settings_by_venue:
+            settings_by_venue[venue.id] = get_or_create_settings(db, venue)
+
+    reservation_rows = list(
+        db.scalars(
+            select(ReservationModel).where(
+                ReservationModel.venue_id.in_(venue_ids),
+                ReservationModel.status.in_(ACTIVE_HOLD_STATES),
+                ReservationModel.reserved_date == date_value,
+            )
+        ).all()
+    )
+    occupied_by_venue_time: dict[tuple[str, str], int] = defaultdict(int)
+    for res in reservation_rows:
+        occupied_by_venue_time[(res.venue_id, res.reserved_time)] += res.party_size
+
+    out: dict[str, VenueAvailabilityOut] = {}
+    for venue in venues:
+        settings = settings_by_venue[venue.id]
+        hour_row = next(
+            (
+                row
+                for row in settings.operating_hours
+                if row.day_of_week == weekday and row.is_active
+            ),
+            None,
+        )
+        if hour_row is None:
+            out[venue.id] = VenueAvailabilityOut(
+                venue_id=venue.id,
+                date=date_value,
+                party_size=party_size,
+                slot_granularity_minutes=30,
+                closed_reason="Venue is closed on this date.",
+                slots=[],
+            )
+            continue
+
+        active_blocks = [
+            row
+            for row in settings.blocked_slots
+            if row.status == "Active" and row.blocked_date == target_date
+        ]
+        discount_map = {
+            str(raw.get("time", "")): int(raw.get("discount_percent") or 0)
+            for raw in (venue.available_slots or [])
+            if raw.get("date") == date_value
+        }
+
+        slots: list[SlotAvailabilityItemOut] = []
+        cursor = datetime.combine(target_date, hour_row.open_time)
+        close = datetime.combine(target_date, hour_row.close_time)
+        while cursor < close:
+            slot_time = cursor.time()
+            slot_key = slot_time.strftime("%H:%M")
+            is_blocked = any(
+                _overlaps(
+                    slot_time,
+                    (cursor + SLOT_STEP).time(),
+                    row.start_time,
+                    row.end_time,
+                )
+                for row in active_blocks
+            )
+            occupied = occupied_by_venue_time.get((venue.id, slot_key), 0)
+            remaining = max(0, settings.default_slot_capacity - occupied)
+            fits_party = remaining >= party_size
+            status = (
+                "blocked"
+                if is_blocked
+                else "available"
+                if fits_party and remaining > 0
+                else "unavailable"
+            )
+            slots.append(
+                SlotAvailabilityItemOut(
+                    time=slot_key,
+                    status=status,
+                    remaining_capacity=remaining,
+                    total_capacity=settings.default_slot_capacity,
+                    is_blocked=is_blocked,
+                    discount_percent=discount_map.get(slot_key, 0),
+                )
+            )
+            cursor += SLOT_STEP
+
+        out[venue.id] = VenueAvailabilityOut(
+            venue_id=venue.id,
+            date=date_value,
+            party_size=party_size,
+            slot_granularity_minutes=30,
+            closed_reason=None,
+            slots=slots,
+        )
+    return out
+
+
 def recommend_venues(db: Session, payload: RecommendationRequestIn) -> RecommendationResponseOut:
     started = time_mod.perf_counter()
     if not payload.consent_granted:
@@ -837,17 +980,21 @@ def recommend_venues(db: Session, payload: RecommendationRequestIn) -> Recommend
     )
 
     mandatory_keys = {_canonical_amenity(m)[0] for m in intent.mandatory_amenities}
+    candidate_venues = [
+        venue
+        for venue in approved_venues
+        if venue.max_capacity >= intent.party_size
+        and (not mandatory_keys or mandatory_keys.issubset(set(_venue_amenity_keys(venue).keys())))
+    ]
+    availability_by_venue = _batch_calculate_availability(
+        db, candidate_venues, intent.reserved_date, intent.party_size
+    )
+
     eligible: list[_EvaluatedCandidate] = []
     nearby_time_pool: set[str] = set()
 
-    for venue in approved_venues:
-        if venue.max_capacity < intent.party_size:
-            continue
-        if mandatory_keys and not mandatory_keys.issubset(set(_venue_amenity_keys(venue).keys())):
-            continue
-        availability = calculate_public_availability(
-            db, venue.id, intent.reserved_date, intent.party_size
-        )
+    for venue in candidate_venues:
+        availability = availability_by_venue[venue.id]
         if availability.closed_reason is not None:
             continue
         slot, open_times = _pick_slot(availability, intent.reserved_time)
